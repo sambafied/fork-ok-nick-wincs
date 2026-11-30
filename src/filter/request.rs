@@ -117,10 +117,15 @@ impl Request {
         self.0.PriorityHint
     }
 
-    // https://docs.microsoft.com/en-us/answers/questions/749979/what-is-a-requestkey-cfapi.html
-    // pub fn request_key(&self) -> i64 {
-    //     self.0.RequestKey
-    // }
+    /// Scalar request and target-session data captured for the original fetch ticket.
+    pub(crate) fn progress_target(&self) -> Option<(i64, u32)> {
+        let end = std::mem::offset_of!(CF_CALLBACK_INFO, RequestKey) + std::mem::size_of::<i64>();
+        if (self.0.StructSize as usize) < end {
+            return None;
+        }
+        let session = self.process_identity()?.session_id();
+        (session != u32::MAX).then_some((self.0.RequestKey, session))
+    }
 
     /// The byte slice assigned to the current placeholder file/directory.
     pub fn file_blob(&self) -> &[u8] {
@@ -334,6 +339,24 @@ mod process_identity_tests {
         let snapshot = Request::new(callback(&value)).process_identity().unwrap();
         assert_eq!(snapshot.id(), 12345);
         assert_eq!(snapshot.session_id(), 0);
+    }
+
+    #[test]
+    fn progress_target_requires_complete_request_and_usable_owned_session() {
+        let original = process(12345, 0);
+        let mut info = callback(&original);
+        info.RequestKey = 63;
+        let end = std::mem::offset_of!(CF_CALLBACK_INFO, RequestKey) + std::mem::size_of::<i64>();
+        info.StructSize = (end - 1) as u32;
+        assert_eq!(Request::new(info).progress_target(), None);
+        info.StructSize = end as u32;
+        assert_eq!(Request::new(info).progress_target(), Some((63, 0)));
+
+        let ignored = process(12345, u32::MAX);
+        info.ProcessInfo = std::ptr::addr_of!(ignored).cast_mut();
+        assert_eq!(Request::new(info).progress_target(), None);
+        info.ProcessInfo = std::ptr::null_mut();
+        assert_eq!(Request::new(info).progress_target(), None);
     }
 
     #[test]

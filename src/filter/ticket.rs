@@ -1,10 +1,11 @@
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
 use windows::{
-    core,
+    core::{self, HRESULT},
     Win32::{
         Foundation::E_INVALIDARG,
         Storage::CloudFilters::{CfReportProviderProgress, CF_CONNECTION_KEY},
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
     },
 };
 
@@ -16,19 +17,50 @@ use crate::{
     sealed, utility,
 };
 
+type ProviderProgress2 =
+    unsafe extern "system" fn(CF_CONNECTION_KEY, i64, i64, i64, i64, u32) -> HRESULT;
+
+fn provider_progress2() -> Option<ProviderProgress2> {
+    static ENTRY: OnceLock<Option<ProviderProgress2>> = OnceLock::new();
+    *ENTRY.get_or_init(|| unsafe {
+        // V1's static import keeps this system DLL loaded for the process lifetime.
+        // V2's ABI is the exact Windows SDK CfReportProviderProgress2 signature.
+        let module = GetModuleHandleW(windows::core::w!("cldapi.dll")).ok()?;
+        let entry = GetProcAddress(module, windows::core::s!("CfReportProviderProgress2"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            ProviderProgress2,
+        >(entry))
+    })
+}
+
 /// A ticket for the [SyncFilter::fetch_data][crate::filter::SyncFilter::fetch_data] callback.
-#[derive(Debug)]
 pub struct FetchData {
     connection_key: RawConnectionKey,
     transfer_key: RawTransferKey,
+    progress_target: Option<(i64, u32)>,
+}
+
+impl std::fmt::Debug for FetchData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchData")
+            .field("connection_key", &self.connection_key)
+            .field("transfer_key", &self.transfer_key)
+            .finish()
+    }
 }
 
 impl FetchData {
     /// Create a new [FetchData].
-    pub(crate) fn new(connection_key: RawConnectionKey, transfer_key: RawTransferKey) -> Self {
+    pub(crate) fn new(
+        connection_key: RawConnectionKey,
+        transfer_key: RawTransferKey,
+        progress_target: Option<(i64, u32)>,
+    ) -> Self {
         Self {
             connection_key,
             transfer_key,
+            progress_target,
         }
     }
 
@@ -54,16 +86,38 @@ impl FetchData {
     /// displaying the speed and progress based on the values set. During background hydrations,
     /// an interactive toast will appear notifying the user of an operation with a progress bar.
     pub fn report_progress(&self, total: u64, completed: u64) -> core::Result<()> {
-        unsafe {
-            CfReportProviderProgress(
-                CF_CONNECTION_KEY(self.connection_key),
-                self.transfer_key,
-                total as i64,
-                completed as i64,
-            )
-        }?;
+        self.report_progress_with(
+            total,
+            completed,
+            provider_progress2,
+            |key, transfer, total, completed| unsafe {
+                CfReportProviderProgress(key, transfer, total, completed)
+            },
+        )
+    }
 
-        Ok(())
+    fn report_progress_with(
+        &self,
+        total: u64,
+        completed: u64,
+        load_v2: impl FnOnce() -> Option<ProviderProgress2>,
+        report_v1: impl FnOnce(CF_CONNECTION_KEY, i64, i64, i64) -> core::Result<()>,
+    ) -> core::Result<()> {
+        // With completed <= total, a representable total also bounds completed.
+        if completed > total || total > i64::MAX as u64 {
+            return Err(core::Error::from_hresult(E_INVALIDARG));
+        }
+        let key = CF_CONNECTION_KEY(self.connection_key);
+        let (total, completed) = (total as i64, completed as i64);
+        if let Some((request, session)) = self.progress_target {
+            if let Some(report_v2) = load_v2() {
+                return unsafe {
+                    report_v2(key, self.transfer_key, request, total, completed, session)
+                }
+                .ok();
+            }
+        }
+        report_v1(key, self.transfer_key, total, completed)
     }
 
     // TODO: response command::Update
@@ -281,6 +335,102 @@ impl Rename {
     /// Confirms the rename/move of a file.
     pub fn pass(&self) -> core::Result<()> {
         command::Rename.execute(self.connection_key, self.transfer_key)
+    }
+}
+
+#[cfg(test)]
+mod provider_progress_tests {
+    use super::*;
+    use windows::Win32::Foundation::{E_FAIL, S_OK};
+
+    unsafe extern "system" fn v2_accepts_original_sample(
+        key: CF_CONNECTION_KEY,
+        transfer: i64,
+        request: i64,
+        total: i64,
+        completed: i64,
+        session: u32,
+    ) -> HRESULT {
+        if (key.0, transfer, request, total, completed, session) == (31, 32, 33, 100, 45, 7) {
+            S_OK
+        } else {
+            E_INVALIDARG
+        }
+    }
+
+    unsafe extern "system" fn v2_refuses_original_sample(
+        key: CF_CONNECTION_KEY,
+        transfer: i64,
+        request: i64,
+        total: i64,
+        completed: i64,
+        session: u32,
+    ) -> HRESULT {
+        if (key.0, transfer, request, total, completed, session) == (31, 32, 33, 100, 45, 0) {
+            E_FAIL
+        } else {
+            E_INVALIDARG
+        }
+    }
+
+    #[test]
+    fn v2_preserves_success_for_the_original_ticket() {
+        let ticket = FetchData::new(31, 32, Some((33, 7)));
+        ticket
+            .report_progress_with(
+                100,
+                45,
+                || Some(v2_accepts_original_sample),
+                |_, _, _, _| panic!("a V2 success must not also report through V1"),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn v2_uses_original_ticket_and_does_not_reissue_failure() {
+        let ticket = FetchData::new(31, 32, Some((33, 0)));
+        let result = ticket.report_progress_with(
+            100,
+            45,
+            || Some(v2_refuses_original_sample),
+            |_, _, _, _| panic!("a V2 failure must not retry through V1"),
+        );
+        assert_eq!(result.unwrap_err().code(), E_FAIL);
+    }
+
+    #[test]
+    fn v1_reports_when_target_or_entry_point_is_absent() {
+        for target in [None, Some((33, 0))] {
+            let ticket = FetchData::new(31, 32, target);
+            ticket
+                .report_progress_with(
+                    100,
+                    45,
+                    || {
+                        assert!(target.is_some());
+                        None
+                    },
+                    |key, transfer, total, completed| {
+                        assert_eq!((key.0, transfer, total, completed), (31, 32, 100, 45));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn invalid_sample_never_dispatches() {
+        let ticket = FetchData::new(31, 32, Some((33, 0)));
+        for (total, completed) in [(1, 2), (i64::MAX as u64 + 1, 0)] {
+            let result = ticket.report_progress_with(
+                total,
+                completed,
+                || panic!("invalid sample must not look up V2"),
+                |_, _, _, _| panic!("invalid sample must not reach V1"),
+            );
+            assert_eq!(result.unwrap_err().code(), E_INVALIDARG);
+        }
     }
 }
 
