@@ -60,7 +60,16 @@ pub fn execute<C: Command>(
     connection_key: RawConnectionKey,
     transfer_key: RawTransferKey,
 ) -> core::Result<C::Result> {
-    let output = execute_raw::<C>(info, connection_key, transfer_key)?;
+    execute_for_request::<C>(info, connection_key, transfer_key, None)
+}
+
+pub(crate) fn execute_for_request<C: Command>(
+    info: CF_OPERATION_PARAMETERS_0,
+    connection_key: RawConnectionKey,
+    transfer_key: RawTransferKey,
+    request_key: Option<i64>,
+) -> core::Result<C::Result> {
+    let output = execute_raw_for_request::<C>(info, connection_key, transfer_key, request_key)?;
     Ok(unsafe { C::result(output) })
 }
 
@@ -69,10 +78,20 @@ pub(crate) fn execute_raw<C: Command>(
     connection_key: RawConnectionKey,
     transfer_key: RawTransferKey,
 ) -> core::Result<CF_OPERATION_PARAMETERS_0> {
+    execute_raw_for_request::<C>(info, connection_key, transfer_key, None)
+}
+
+fn execute_raw_for_request<C: Command>(
+    info: CF_OPERATION_PARAMETERS_0,
+    connection_key: RawConnectionKey,
+    transfer_key: RawTransferKey,
+    request_key: Option<i64>,
+) -> core::Result<CF_OPERATION_PARAMETERS_0> {
     execute_with::<C>(
         info,
         connection_key,
         transfer_key,
+        request_key,
         |operation, parameters| unsafe { CfExecute(operation, parameters) },
     )
 }
@@ -81,6 +100,7 @@ fn execute_with<C: Command>(
     info: CF_OPERATION_PARAMETERS_0,
     connection_key: RawConnectionKey,
     transfer_key: RawTransferKey,
+    request_key: Option<i64>,
     invoke: impl FnOnce(&CF_OPERATION_INFO, &mut CF_OPERATION_PARAMETERS) -> core::Result<()>,
 ) -> core::Result<CF_OPERATION_PARAMETERS_0> {
     let operation = CF_OPERATION_INFO {
@@ -90,8 +110,7 @@ fn execute_with<C: Command>(
         TransferKey: transfer_key,
         CorrelationVector: ptr::null(),
         SyncStatus: ptr::null(),
-        // Request context propagation is tracked separately in fork #5.
-        RequestKey: CloudFilters::CF_REQUEST_KEY_DEFAULT as i64,
+        RequestKey: request_key.unwrap_or(CloudFilters::CF_REQUEST_KEY_DEFAULT as i64),
     };
     let mut parameters = CF_OPERATION_PARAMETERS {
         ParamSize: (mem::size_of::<C::Field>() + offset_of!(CF_OPERATION_PARAMETERS, Anonymous))
@@ -105,8 +124,29 @@ fn execute_with<C: Command>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::Read;
+    use crate::command::{Read, Write};
     use windows::Win32::Foundation::E_FAIL;
+
+    #[test]
+    fn transfer_operation_preserves_original_request_key_or_native_default() {
+        let command = Write {
+            buffer: &[0; 8],
+            position: 0,
+        };
+        for (request, expected) in [
+            (Some(i64::MIN + 7), i64::MIN + 7),
+            (Some(0), 0),
+            (None, CloudFilters::CF_REQUEST_KEY_DEFAULT as i64),
+        ] {
+            execute_with::<Write>(command.build(), 1, 2, request, |operation, _| {
+                assert_eq!(operation.RequestKey, expected);
+                assert_eq!(operation.ConnectionKey.0, 1);
+                assert_eq!(operation.TransferKey, 2);
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
 
     #[test]
     fn returns_native_output_and_preserves_failure() {
@@ -115,13 +155,13 @@ mod tests {
             buffer: &mut buffer,
             position: 0,
         };
-        let output = execute_with::<Read>(command.build(), 1, 2, |_, params| {
+        let output = execute_with::<Read>(command.build(), 1, 2, None, |_, params| {
             params.Anonymous.RetrieveData.ReturnedLength = 42;
             Ok(())
         })
         .unwrap();
         assert_eq!(unsafe { Read::result(output) }, 42);
-        let failed = execute_with::<Read>(command.build(), 1, 2, |_, _| Err(E_FAIL.into()));
+        let failed = execute_with::<Read>(command.build(), 1, 2, None, |_, _| Err(E_FAIL.into()));
         assert_eq!(failed.err().unwrap().code(), E_FAIL);
     }
 }

@@ -14,7 +14,7 @@ use windows::{
 };
 
 use crate::{
-    command::executor::{execute, Command, Fallible},
+    command::executor::{execute, execute_for_request, Command, Fallible},
     error::CloudErrorKind,
     filter::{RawConnectionKey, RawTransferKey},
     metadata::Metadata,
@@ -90,11 +90,12 @@ impl Write<'_> {
     pub(crate) fn fail_range(
         connection_key: RawConnectionKey,
         transfer_key: RawTransferKey,
+        request_key: Option<i64>,
         error_kind: CloudErrorKind,
         offset: i64,
         length: i64,
     ) -> core::Result<()> {
-        execute::<Self>(
+        execute_for_request::<Self>(
             CF_OPERATION_PARAMETERS_0 {
                 TransferData: CF_OPERATION_PARAMETERS_0_0 {
                     Flags: CloudFilters::CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
@@ -106,6 +107,7 @@ impl Write<'_> {
             },
             connection_key,
             transfer_key,
+            request_key,
         )
     }
 }

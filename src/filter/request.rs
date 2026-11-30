@@ -15,6 +15,25 @@ impl Request {
         Self(info, process_identity)
     }
 
+    /// Copies only the bytes provided by the original FETCH_DATA callback.
+    ///
+    /// # Safety
+    /// The caller must provide a valid callback header and the buffer length
+    /// reported by its StructSize. Any present ProcessInfo must remain valid
+    /// through construction, as it would for Request::new.
+    pub(crate) unsafe fn from_fetch_callback(info: *const CF_CALLBACK_INFO) -> Self {
+        let size = unsafe { std::ptr::addr_of!((*info).StructSize).read_unaligned() };
+        let mut owned: CF_CALLBACK_INFO = unsafe { std::mem::zeroed() };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                info.cast::<u8>(),
+                std::ptr::addr_of_mut!(owned).cast::<u8>(),
+                (size as usize).min(std::mem::size_of::<CF_CALLBACK_INFO>()),
+            );
+        }
+        Self::new(owned)
+    }
+
     /// The GUID path of the current volume.
     ///
     /// The returned value comes in the form `\?\Volume{GUID}`.
@@ -117,14 +136,30 @@ impl Request {
         self.0.PriorityHint
     }
 
+    /// Original request key, independent of optional process metadata.
+    pub(crate) fn request_key(&self) -> Option<i64> {
+        // The owned info has storage for the whole structure. The size check
+        // still distinguishes keys provided by the callback from absent fields.
+        unsafe { Self::callback_request_key(&self.0) }
+    }
+
+    /// Reads only the original callback header and, if supplied, its request key.
+    ///
+    /// # Safety
+    /// The callback pointer must be non-null and point to its original readable
+    /// header and the bytes admitted by StructSize.
+    pub(crate) unsafe fn callback_request_key(info: *const CF_CALLBACK_INFO) -> Option<i64> {
+        let size = unsafe { std::ptr::addr_of!((*info).StructSize).read_unaligned() };
+        let end = std::mem::offset_of!(CF_CALLBACK_INFO, RequestKey) + std::mem::size_of::<i64>();
+        ((size as usize) >= end)
+            .then(|| unsafe { std::ptr::addr_of!((*info).RequestKey).read_unaligned() })
+    }
+
     /// Scalar request and target-session data captured for the original fetch ticket.
     pub(crate) fn progress_target(&self) -> Option<(i64, u32)> {
-        let end = std::mem::offset_of!(CF_CALLBACK_INFO, RequestKey) + std::mem::size_of::<i64>();
-        if (self.0.StructSize as usize) < end {
-            return None;
-        }
+        let request = self.request_key()?;
         let session = self.process_identity()?.session_id();
-        (session != u32::MAX).then_some((self.0.RequestKey, session))
+        (session != u32::MAX).then_some((request, session))
     }
 
     /// The byte slice assigned to the current placeholder file/directory.
@@ -357,6 +392,31 @@ mod process_identity_tests {
         assert_eq!(Request::new(info).progress_target(), None);
         info.ProcessInfo = std::ptr::null_mut();
         assert_eq!(Request::new(info).progress_target(), None);
+    }
+
+    #[test]
+    fn fetch_request_key_does_not_depend_on_process_info() {
+        let mut info = callback(std::ptr::null());
+        info.RequestKey = i64::MIN + 63;
+        let request = unsafe { Request::from_fetch_callback(&info) };
+        assert_eq!(request.request_key(), Some(info.RequestKey));
+        assert_eq!(request.progress_target(), None);
+        assert_eq!(
+            unsafe { Request::callback_request_key(&info) },
+            Some(info.RequestKey),
+        );
+    }
+
+    #[test]
+    fn truncated_fetch_callback_does_not_admit_request_key() {
+        let mut info = callback(std::ptr::null());
+        info.RequestKey = 63;
+        let end = std::mem::offset_of!(CF_CALLBACK_INFO, RequestKey) + std::mem::size_of::<i64>();
+        info.StructSize = (end - 1) as u32;
+        let request = unsafe { Request::from_fetch_callback(&info) };
+        assert_eq!(request.request_key(), None);
+        assert_eq!(request.progress_target(), None);
+        assert_eq!(unsafe { Request::callback_request_key(&info) }, None);
     }
 
     #[test]

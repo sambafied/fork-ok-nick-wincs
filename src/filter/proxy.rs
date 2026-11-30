@@ -145,6 +145,7 @@ unsafe fn report_failure(
                 command::Write::fail_range(
                     connection,
                     transfer,
+                    Request::callback_request_key(info),
                     error,
                     range.RequiredFileOffset,
                     range.RequiredLength,
@@ -171,10 +172,11 @@ pub unsafe extern "system" fn fetch_data<T: SyncFilter + 'static>(
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
     guarded::<T>(info, params, Failure::Fetch, |filter| {
-        let request = Request::new(*info);
+        let request = Request::from_fetch_callback(info);
         let ticket = ticket::FetchData::new(
             request.connection_key(),
             request.transfer_key(),
+            request.request_key(),
             request.progress_target(),
         );
         filter.fetch_data(

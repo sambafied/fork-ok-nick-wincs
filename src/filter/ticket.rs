@@ -38,6 +38,7 @@ fn provider_progress2() -> Option<ProviderProgress2> {
 pub struct FetchData {
     connection_key: RawConnectionKey,
     transfer_key: RawTransferKey,
+    request_key: Option<i64>,
     progress_target: Option<(i64, u32)>,
 }
 
@@ -55,11 +56,13 @@ impl FetchData {
     pub(crate) fn new(
         connection_key: RawConnectionKey,
         transfer_key: RawTransferKey,
+        request_key: Option<i64>,
         progress_target: Option<(i64, u32)>,
     ) -> Self {
         Self {
             connection_key,
             transfer_key,
+            request_key,
             progress_target,
         }
     }
@@ -75,6 +78,7 @@ impl FetchData {
         command::Write::fail_range(
             self.connection_key,
             self.transfer_key,
+            self.request_key,
             error_kind,
             offset,
             length,
@@ -143,11 +147,16 @@ impl utility::ReadAt for FetchData {
     ///
     /// This method is equivalent to calling `CfExecute` with `CF_OPERATION_TYPE_RETRIEVE_DATA`.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> core::Result<u64> {
-        command::Read {
-            buffer: buf,
-            position: offset,
-        }
-        .execute(self.connection_key, self.transfer_key)
+        command::execute_for_request::<command::Read>(
+            command::Read {
+                buffer: buf,
+                position: offset,
+            }
+            .build(),
+            self.connection_key,
+            self.transfer_key,
+            self.request_key,
+        )
     }
 }
 
@@ -159,11 +168,16 @@ impl utility::WriteAt for FetchData {
     ///
     /// This method is equivalent to calling `CfExecute` with `CF_OPERATION_TYPE_TRANSFER_DATA`.
     fn write_at(&self, buf: &[u8], offset: u64) -> core::Result<()> {
-        command::Write {
-            buffer: buf,
-            position: offset,
-        }
-        .execute(self.connection_key, self.transfer_key)
+        command::execute_for_request::<command::Write>(
+            command::Write {
+                buffer: buf,
+                position: offset,
+            }
+            .build(),
+            self.connection_key,
+            self.transfer_key,
+            self.request_key,
+        )
     }
 }
 
@@ -375,7 +389,7 @@ mod provider_progress_tests {
 
     #[test]
     fn v2_preserves_success_for_the_original_ticket() {
-        let ticket = FetchData::new(31, 32, Some((33, 7)));
+        let ticket = FetchData::new(31, 32, Some(33), Some((33, 7)));
         ticket
             .report_progress_with(
                 100,
@@ -388,7 +402,7 @@ mod provider_progress_tests {
 
     #[test]
     fn v2_uses_original_ticket_and_does_not_reissue_failure() {
-        let ticket = FetchData::new(31, 32, Some((33, 0)));
+        let ticket = FetchData::new(31, 32, Some(33), Some((33, 0)));
         let result = ticket.report_progress_with(
             100,
             45,
@@ -401,7 +415,7 @@ mod provider_progress_tests {
     #[test]
     fn v1_reports_when_target_or_entry_point_is_absent() {
         for target in [None, Some((33, 0))] {
-            let ticket = FetchData::new(31, 32, target);
+            let ticket = FetchData::new(31, 32, Some(33), target);
             ticket
                 .report_progress_with(
                     100,
@@ -421,7 +435,7 @@ mod provider_progress_tests {
 
     #[test]
     fn invalid_sample_never_dispatches() {
-        let ticket = FetchData::new(31, 32, Some((33, 0)));
+        let ticket = FetchData::new(31, 32, Some(33), Some((33, 0)));
         for (total, completed) in [(1, 2), (i64::MAX as u64 + 1, 0)] {
             let result = ticket.report_progress_with(
                 total,
