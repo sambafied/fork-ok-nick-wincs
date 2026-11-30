@@ -5,3 +5,4 @@ pub use commands::{CreatePlaceholders, Dehydrate, Delete, Read, Rename, Validate
 pub use executor::{Command, Fallible};
 
 pub(crate) use commands::placeholder_batch;
+pub(crate) use executor::execute_for_request;
