@@ -172,7 +172,11 @@ pub unsafe extern "system" fn fetch_data<T: SyncFilter + 'static>(
 ) {
     guarded::<T>(info, params, Failure::Fetch, |filter| {
         let request = Request::new(*info);
-        let ticket = ticket::FetchData::new(request.connection_key(), request.transfer_key());
+        let ticket = ticket::FetchData::new(
+            request.connection_key(),
+            request.transfer_key(),
+            request.progress_target(),
+        );
         filter.fetch_data(
             request,
             ticket,
